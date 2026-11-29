@@ -185,6 +185,7 @@ DEFAULT_LAUNCHER_CONFIG: Dict[str, Any] = {
         "adb_address": "",
         "instance_index": 0,
         "touch_type": "minitouch",
+        "mumu_ipc_screencap": True,
         "auto_launch": True,
     },
     "ai": {
@@ -290,6 +291,7 @@ DEFAULT_LAUNCHER_CONFIG: Dict[str, Any] = {
             "shop_refresh",
         ],
         "timeout_sec": 0,
+        "battle_freeze_timeout_sec": 120,
     },
     "reclamation": {
         "use_gui_config": True,
@@ -674,6 +676,78 @@ def discover_mumu_manager(
         ):
             if cand.is_file():
                 return _normalize_exe_path(cand)
+    return None
+
+
+_MUMU_IPC_DLL_REL_PATHS: Tuple[Tuple[str, ...], ...] = (
+    ("nx_device", "15.0", "shell", "sdk", "external_renderer_ipc.dll"),
+    ("nx_device", "12.0", "shell", "sdk", "external_renderer_ipc.dll"),
+    ("shell", "sdk", "external_renderer_ipc.dll"),
+)
+
+
+def _has_mumu_ipc_dll(root: Path) -> bool:
+    try:
+        if not root.is_dir():
+            return False
+        for rel in _MUMU_IPC_DLL_REL_PATHS:
+            if root.joinpath(*rel).is_file():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def discover_mumu_root(
+    config: Optional[Dict[str, Any]] = None,
+    adb_path: str = "",
+    maa_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """Locate the MuMu 12 installation root containing external_renderer_ipc.dll for MaaCore MumuExtras."""
+    roots: List[Path] = []
+    cfg = config or {}
+    emu = cfg.get("emulator", {}) if isinstance(cfg.get("emulator"), dict) else {}
+
+    def _add_ancestors(p: Path) -> None:
+        cur = p.parent if p.is_file() else p
+        for _ in range(4):
+            roots.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    emu_path = str(emu.get("path", "") or "").strip()
+    if emu_path:
+        _add_ancestors(Path(emu_path))
+    if adb_path:
+        ap = Path(adb_path)
+        if ap.exists():
+            _add_ancestors(ap)
+    cs = _read_maa_gui_connect_settings(maa_dir)
+    for key_path in (
+        (cs.get("Extras") or {}).get("MuMuEmulator12", {}).get("EmulatorPath", "")
+        if isinstance(cs.get("Extras"), dict)
+        else "",
+        cs.get("AdbPath", ""),
+    ):
+        s = str(key_path or "").strip()
+        if s:
+            kp = Path(s)
+            if kp.exists():
+                _add_ancestors(kp)
+
+    mgr = discover_mumu_manager(config=config, adb_path=adb_path, maa_dir=maa_dir)
+    if mgr:
+        _add_ancestors(Path(mgr))
+
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if _has_mumu_ipc_dll(root):
+            return str(root.resolve())
     return None
 
 

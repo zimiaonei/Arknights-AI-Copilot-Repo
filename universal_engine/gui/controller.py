@@ -1413,6 +1413,13 @@ class LauncherController:
             rl_task_timeout_sec = max(0, int(raw_rl_task_timeout)) if raw_rl_task_timeout not in (None, "") else 0
         except Exception:
             rl_task_timeout_sec = 0
+        raw_rl_freeze_timeout = rl_cfg.get("battle_freeze_timeout_sec", 120)
+        try:
+            rl_battle_freeze_timeout_sec = (
+                max(0, int(raw_rl_freeze_timeout)) if raw_rl_freeze_timeout not in (None, "") else 120
+            )
+        except Exception:
+            rl_battle_freeze_timeout_sec = 120
         rl_ai_copilot = bool(rl_cfg.get("ai_copilot_enabled", False))
         rl_timeout_fallback = bool(rl_cfg.get("ai_auto_fallback_on_timeout", True))
         rl_timeout_sec = float(rl_cfg.get("ai_decision_timeout_sec", 45.0) or 45.0)
@@ -1436,6 +1443,7 @@ class LauncherController:
         # 5. Emulator normalized fields
         emu_type = str(emu_cfg.get("type", "auto") or "auto")
         adb_address = str(emu_cfg.get("adb_address", "") or "")
+        mumu_ipc_screencap = True if emu_cfg.get("mumu_ipc_screencap") is None else bool(emu_cfg.get("mumu_ipc_screencap"))
 
         # 6. AI normalized fields
         ai_mode = str(ai_cfg.get("mode", "agent_collab") or "agent_collab")
@@ -1482,6 +1490,7 @@ class LauncherController:
             "core_char": rl_core_char,
             "starts_count": rl_starts_count,
             "timeout_sec": rl_task_timeout_sec,
+            "battle_freeze_timeout_sec": rl_battle_freeze_timeout_sec,
             "ai_copilot_enabled": rl_ai_copilot,
             "ai_auto_fallback_on_timeout": rl_timeout_fallback,
             "ai_decision_timeout_sec": rl_timeout_sec,
@@ -1507,6 +1516,7 @@ class LauncherController:
         nested_emulator = {
             "type": emu_type,
             "adb_address": adb_address,
+            "mumu_ipc_screencap": mumu_ipc_screencap,
         }
         nested_notifications = {
             "webhook_enabled": webhook_enabled,
@@ -1553,6 +1563,7 @@ class LauncherController:
             "rl_core_char": rl_core_char,
             "rl_starts_count": rl_starts_count,
             "rl_task_timeout_sec": rl_task_timeout_sec,
+            "rl_battle_freeze_timeout_sec": rl_battle_freeze_timeout_sec,
             "rl_ai_copilot": rl_ai_copilot,
             "rl_timeout_fallback": rl_timeout_fallback,
             "rl_timeout_sec": rl_timeout_sec,
@@ -1565,6 +1576,7 @@ class LauncherController:
             "ra_clear_store": ra_clear_store,
             "emu_type": emu_type,
             "adb_address": adb_address,
+            "mumu_ipc_screencap": mumu_ipc_screencap,
             "ai_mode": ai_mode,
             "base_url": base_url,
             "api_key": api_key,
@@ -1722,6 +1734,11 @@ class LauncherController:
             if "timeout_sec" in r:
                 rl_to = r["timeout_sec"]
                 rl_cfg["timeout_sec"] = max(0, _safe_int(rl_to, 0)) if rl_to not in (None, "") else 0
+            if "battle_freeze_timeout_sec" in r:
+                rl_fto = r["battle_freeze_timeout_sec"]
+                rl_cfg["battle_freeze_timeout_sec"] = (
+                    max(0, _safe_int(rl_fto, 120)) if rl_fto not in (None, "") else 120
+                )
             if "ai_copilot_enabled" in r:
                 rl_cfg["ai_copilot_enabled"] = bool(r["ai_copilot_enabled"])
             if "ai_auto_fallback_on_timeout" in r:
@@ -1762,6 +1779,8 @@ class LauncherController:
                 emu_cfg["type"] = str(em["type"])
             if "adb_address" in em:
                 emu_cfg["adb_address"] = str(em["adb_address"]).strip()
+            if "mumu_ipc_screencap" in em:
+                emu_cfg["mumu_ipc_screencap"] = bool(em["mumu_ipc_screencap"])
             for k, v in em.items():
                 if k not in emu_cfg:
                     emu_cfg[k] = v
@@ -1913,6 +1932,11 @@ class LauncherController:
             rl_to_val = max(0, _safe_int(raw_rl_to, 0)) if raw_rl_to not in (None, "") else 0
             if not has_rl or rl_to_val != prev_settings.get("rl_task_timeout_sec"):
                 rl_cfg["timeout_sec"] = rl_to_val
+        if "rl_battle_freeze_timeout_sec" in payload:
+            raw_rl_fto = payload["rl_battle_freeze_timeout_sec"]
+            rl_fto_val = max(0, _safe_int(raw_rl_fto, 120)) if raw_rl_fto not in (None, "") else 120
+            if not has_rl or rl_fto_val != prev_settings.get("rl_battle_freeze_timeout_sec"):
+                rl_cfg["battle_freeze_timeout_sec"] = rl_fto_val
         if "rl_ai_copilot" in payload:
             rac = bool(payload["rl_ai_copilot"])
             if not has_rl or rac != prev_settings.get("rl_ai_copilot"):
@@ -1964,6 +1988,10 @@ class LauncherController:
             aa = str(payload["adb_address"]).strip()
             if not has_emu or aa != prev_settings.get("adb_address"):
                 emu_cfg["adb_address"] = aa
+        if "mumu_ipc_screencap" in payload:
+            mipc = bool(payload["mumu_ipc_screencap"])
+            if not has_emu or mipc != prev_settings.get("mumu_ipc_screencap"):
+                emu_cfg["mumu_ipc_screencap"] = mipc
 
         if "ai_mode" in payload:
             aim = str(payload["ai_mode"])

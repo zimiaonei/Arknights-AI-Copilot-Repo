@@ -1004,6 +1004,10 @@
         var rlTaskTo = rl.timeout_sec != null ? rl.timeout_sec : (cfg.rl_task_timeout_sec != null ? cfg.rl_task_timeout_sec : 0);
         $('set-rl-task-timeout').value = rlTaskTo;
       }
+      if ($('set-rl-freeze-timeout')) {
+        var rlFreezeTo = rl.battle_freeze_timeout_sec != null ? rl.battle_freeze_timeout_sec : (cfg.rl_battle_freeze_timeout_sec != null ? cfg.rl_battle_freeze_timeout_sec : 120);
+        $('set-rl-freeze-timeout').value = rlFreezeTo;
+      }
 
       if ($('set-sw-rl-ai')) $('set-sw-rl-ai').checked = rl.ai_copilot_enabled != null ? Boolean(rl.ai_copilot_enabled) : Boolean(cfg.rl_ai_copilot);
       if ($('set-sw-rl-timeout-fallback')) $('set-sw-rl-timeout-fallback').checked = rl.ai_auto_fallback_on_timeout != null ? (rl.ai_auto_fallback_on_timeout !== false) : (cfg.rl_timeout_fallback !== false);
@@ -1028,6 +1032,9 @@
       if ($('set-timeout-sec')) $('set-timeout-sec').value = ai.timeout_sec != null ? ai.timeout_sec : (cfg.timeout_sec != null ? cfg.timeout_sec : 30);
       if ($('set-maa-path')) $('set-maa-path').value = cfg.maa_path || '';
       if ($('set-adb-address')) $('set-adb-address').value = emu.adb_address || cfg.adb_address || '127.0.0.1:16384';
+      if ($('set-sw-mumu-ipc')) {
+        $('set-sw-mumu-ipc').checked = emu.mumu_ipc_screencap != null ? (emu.mumu_ipc_screencap !== false) : (cfg.mumu_ipc_screencap !== false);
+      }
 
       // Tab 5: Webhook 通知
       if ($('set-sw-webhook')) $('set-sw-webhook').checked = notif.webhook_enabled != null ? Boolean(notif.webhook_enabled) : Boolean(cfg.webhook_enabled);
@@ -1103,7 +1110,8 @@
 
     var payload = {
       emulator: {
-        adb_address: ($('set-adb-address') ? $('set-adb-address').value : '').trim() || '127.0.0.1:16384'
+        adb_address: ($('set-adb-address') ? $('set-adb-address').value : '').trim() || '127.0.0.1:16384',
+        mumu_ipc_screencap: $('set-sw-mumu-ipc') ? $('set-sw-mumu-ipc').checked : true
       },
       ai: {
         mode: aiMode,
@@ -1145,6 +1153,7 @@
         core_char: ($('set-rl-core-char') ? $('set-rl-core-char').value : '').trim(),
         starts_count: $('set-rl-starts') && $('set-rl-starts').value.trim() ? parseInt($('set-rl-starts').value.trim(), 10) : null,
         timeout_sec: $('set-rl-task-timeout') && $('set-rl-task-timeout').value.trim() !== '' ? Math.max(0, parseInt($('set-rl-task-timeout').value.trim(), 10) || 0) : 0,
+        battle_freeze_timeout_sec: $('set-rl-freeze-timeout') && $('set-rl-freeze-timeout').value.trim() !== '' ? Math.max(0, parseInt($('set-rl-freeze-timeout').value.trim(), 10) || 0) : 120,
         ai_copilot_enabled: $('set-sw-rl-ai') ? $('set-sw-rl-ai').checked : false,
         ai_auto_fallback_on_timeout: $('set-sw-rl-timeout-fallback') ? $('set-sw-rl-timeout-fallback').checked : true,
         ai_decision_timeout_sec: parseFloat($('set-rl-timeout') ? $('set-rl-timeout').value : '45') || 45.0,

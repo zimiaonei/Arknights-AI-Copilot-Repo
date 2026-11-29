@@ -27,6 +27,7 @@ from .utils.env_doctor import (
     check_adb_resolution,
     discover_adb_executable,
     discover_mumu_manager,
+    discover_mumu_root,
     ensure_runtime_dirs,
     get_base_dir,
     get_maa_version,
@@ -713,6 +714,173 @@ def _is_benign_roguelike_probe_subtask_error(details: Dict[str, Any]) -> bool:
     )
 
 
+def _infer_mumu_instance_index(adb_addr: str, emu_cfg: Optional[Dict[str, Any]] = None) -> int:
+    """Infer MuMu 12 instance index from standard local port (16384 + 32*idx) or config fallback."""
+    addr = str(adb_addr or "").strip()
+    if ":" in addr:
+        host, port_s = addr.rsplit(":", 1)
+        host_l = host.strip().lower()
+        if host_l in ("127.0.0.1", "localhost") and port_s.isdigit():
+            port = int(port_s)
+            if 16384 <= port <= 65535 and (port - 16384) % 32 == 0:
+                return (port - 16384) // 32
+    cfg = emu_cfg if isinstance(emu_cfg, dict) else {}
+    raw_idx = cfg.get("instance_index", 0)
+    if isinstance(raw_idx, bool):
+        return 0
+    try:
+        return max(0, int(raw_idx))
+    except Exception:
+        return 0
+
+
+def build_mumu_connection_extras(
+    config: Optional[Dict[str, Any]],
+    adb_path: str = "",
+    adb_addr: str = "",
+    maa_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build MaaCore MuMuEmulator12 extras dict for native external_renderer_ipc.dll screencap, or None if disabled/unavailable."""
+    cfg = config if isinstance(config, dict) else {}
+    emu_cfg = cfg.get("emulator", {}) if isinstance(cfg.get("emulator"), dict) else {}
+    if not bool(emu_cfg.get("mumu_ipc_screencap", True)):
+        return None
+    mumu_root = discover_mumu_root(config=cfg, adb_path=adb_path, maa_dir=maa_dir)
+    if not mumu_root:
+        return None
+    idx = _infer_mumu_instance_index(adb_addr, emu_cfg)
+    touch_mode = str(emu_cfg.get("touch_type", "minitouch") or "minitouch").strip().lower()
+    enable_mumu_touch = touch_mode == "mumuextras"
+    client_type = get_server_spec(cfg).get("client_type", "Official")
+    return {
+        "path": mumu_root,
+        "index": idx,
+        "touch": enable_mumu_touch,
+        "client_type": client_type,
+    }
+
+
+def _apply_connection_extras_safe(asst_cls: Any, conn_cfg: str, extras: Dict[str, Any]) -> bool:
+    """Invoke Asst.set_connection_extras on the class (Python/asst/asst.py omits @staticmethod)."""
+    fn = getattr(asst_cls, "set_connection_extras", None)
+    if not callable(fn):
+        return False
+    try:
+        fn(conn_cfg, extras)
+        return True
+    except Exception:
+        return False
+
+
+def _compute_frame_visual_diff(img_a: Any, img_b: Any) -> float:
+    """Compute mean absolute grayscale difference (0..255) on 160x90 thumbnails of two PIL images."""
+    if img_a is None or img_b is None:
+        return 255.0
+    try:
+        ta = img_a.convert("L").resize((160, 90))
+        tb = img_b.convert("L").resize((160, 90))
+        ba = ta.tobytes()
+        bb = tb.tobytes()
+        if not ba or len(ba) != len(bb):
+            return 255.0
+        if ba == bb:
+            return 0.0
+        total = sum(abs(x - y) for x, y in zip(ba, bb))
+        return total / float(len(ba))
+    except Exception:
+        return 255.0
+
+
+class BattleFreezeWatchdog:
+    """Detects prolonged bit-identical/static screen freezes during unattended battles without high-frequency probing."""
+
+    _ACTIVITY_MESSAGES = frozenset(("SubTaskStart", "SubTaskCompleted", "SubTaskExtraInfo"))
+
+    def __init__(
+        self,
+        freeze_timeout_sec: float = 120.0,
+        probe_interval_sec: float = 20.0,
+        quiet_before_probe_sec: float = 20.0,
+        diff_threshold: float = 0.5,
+        min_static_samples: int = 3,
+        start_ts: Optional[float] = None,
+    ) -> None:
+        self.freeze_timeout_sec = max(0.0, float(freeze_timeout_sec))
+        self.probe_interval_sec = max(5.0, float(probe_interval_sec))
+        self.quiet_before_probe_sec = max(0.0, float(quiet_before_probe_sec))
+        self.diff_threshold = max(0.0, float(diff_threshold))
+        self.min_static_samples = max(2, int(min_static_samples))
+        t0 = float(start_ts) if start_ts is not None else time.time()
+        self.last_activity_ts: float = t0
+        self.last_probe_ts: float = t0
+        self.static_since_ts: Optional[float] = None
+        self.static_sample_count: int = 0
+        self.last_frame: Any = None
+
+    def observe_events(self, events: List[Dict[str, Any]], now_ts: Optional[float] = None) -> None:
+        """Reset quiet/freeze state when real MaaCore task progress occurs (ignoring ConnectionInfo heartbeats)."""
+        now = float(now_ts) if now_ts is not None else time.time()
+        saw_activity = False
+        for ev in events or []:
+            msg = str(ev.get("message", "") or "")
+            if msg in self._ACTIVITY_MESSAGES:
+                saw_activity = True
+                break
+        if saw_activity:
+            self.last_activity_ts = now
+            self.static_since_ts = None
+            self.static_sample_count = 0
+            self.last_frame = None
+
+    def should_probe(self, now_ts: Optional[float] = None) -> bool:
+        if self.freeze_timeout_sec <= 0.0:
+            return False
+        now = float(now_ts) if now_ts is not None else time.time()
+        if (now - self.last_activity_ts) < self.quiet_before_probe_sec:
+            return False
+        return (now - self.last_probe_ts) >= self.probe_interval_sec
+
+    def record_frame(self, img: Any, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now_ts) if now_ts is not None else time.time()
+        self.last_probe_ts = now
+        if self.last_frame is None:
+            self.last_frame = img
+            self.static_since_ts = now
+            self.static_sample_count = 1
+            return {
+                "frozen": False,
+                "static_duration": 0.0,
+                "diff": None,
+                "static_samples": 1,
+            }
+        diff = _compute_frame_visual_diff(self.last_frame, img)
+        if diff > self.diff_threshold:
+            self.last_frame = img
+            self.static_since_ts = now
+            self.static_sample_count = 1
+            return {
+                "frozen": False,
+                "static_duration": 0.0,
+                "diff": round(diff, 4),
+                "static_samples": 1,
+            }
+        self.static_sample_count += 1
+        if self.static_since_ts is None:
+            self.static_since_ts = now
+        static_dur = max(0.0, now - self.static_since_ts)
+        is_frozen = (
+            self.freeze_timeout_sec > 0.0
+            and static_dur >= self.freeze_timeout_sec
+            and self.static_sample_count >= self.min_static_samples
+        )
+        return {
+            "frozen": is_frozen,
+            "static_duration": round(static_dur, 1),
+            "diff": round(diff, 4),
+            "static_samples": self.static_sample_count,
+        }
+
+
 class MaaSession:
     """Single MaaCore.dll Asst session with live callback streaming, log slicing, and cancellation."""
 
@@ -758,7 +926,7 @@ class MaaSession:
             try:
                 print(text)
             except UnicodeEncodeError:
-                print(text.encode("ascii", errors="replace").decode("ascii"))
+                print(text.encode('ascii', errors='replace').decode('ascii'))
 
     def _call_asst_connect_cancellable(self, conn_cfg: str) -> bool:
         """Invoke self._asst.connect in a helper thread so cancel_event aborts within <=0.5s."""
@@ -854,7 +1022,33 @@ class MaaSession:
         self._asst.set_instance_option(InstanceOptionType.touch_type, self.touch_type)
         self._asst.set_instance_option(InstanceOptionType.deployment_with_pause, self.deployment_with_pause)
 
+        mumu_extras_applied = False
+        if conn_cfg == "MuMuEmulator12":
+            mumu_extras = build_mumu_connection_extras(
+                self.config,
+                adb_path=self.adb_path,
+                adb_addr=self.adb_addr,
+                maa_dir=self.maa_dir,
+            )
+            if mumu_extras:
+                if _apply_connection_extras_safe(Asst, "MuMuEmulator12", mumu_extras):
+                    mumu_extras_applied = True
+                    self._emit_log(
+                        f"[ADB] 已启用 MuMu 12 原生 IPC 截图增强 (MumuExtras, index={mumu_extras['index']}, "
+                        f"client_type={mumu_extras['client_type']}, touch={mumu_extras['touch']}, path={mumu_extras['path']})"
+                    )
+            else:
+                _apply_connection_extras_safe(Asst, "MuMuEmulator12", {})
+                emu_cfg_cur = self.config.get("emulator", {}) if isinstance(self.config.get("emulator"), dict) else {}
+                if not bool(emu_cfg_cur.get("mumu_ipc_screencap", True)):
+                    self._emit_log("[ADB] 已关闭 MuMu 12 IPC 截图增强，使用标准 ADB 截图模式。")
+
         ok = self._call_asst_connect_cancellable(conn_cfg)
+        if not ok and mumu_extras_applied and not (self.cancel_event is not None and self.cancel_event.is_set()):
+            self._emit_log("[ADB] 启用 MumuExtras 首次连接失败，自动清空 IPC 扩展并回退标准 ADB 截图重试...")
+            _apply_connection_extras_safe(Asst, "MuMuEmulator12", {})
+            mumu_extras_applied = False
+            ok = self._call_asst_connect_cancellable(conn_cfg)
         if not ok and not (self.cancel_event is not None and self.cancel_event.is_set()):
             self._emit_log("[ADB] 首次 MaaCore connect 失败，尝试 disconnect + connect 自愈后重连...")
             try:
@@ -965,6 +1159,9 @@ class MaaSession:
         story_skip_on_copilot: bool = False,
         tick_callback: Optional[Callable[["MaaSession", List[Dict[str, Any]]], None]] = None,
         detect_network_disconnect: bool = True,
+        detect_battle_freeze: bool = False,
+        battle_freeze_timeout_sec: float = 120.0,
+        battle_freeze_probe_interval_sec: float = 20.0,
     ) -> Dict[str, Any]:
         _dry_ctx = runtime_guard.get_active_dry_run_context()
         if _dry_ctx is not None or self._dry_run_mode:
@@ -1010,6 +1207,8 @@ class MaaSession:
                 "error_reason": "asst.start() 返回 False",
                 "network_disconnect_detected": False,
                 "network_disconnect_info": None,
+                "battle_freeze_detected": False,
+                "battle_freeze_info": None,
             }
 
         timed_out = False
@@ -1019,10 +1218,22 @@ class MaaSession:
         ev_cursor = start_ev_idx
         tick_ev_cursor = start_ev_idx
         net_ev_cursor = start_ev_idx
+        freeze_ev_cursor = start_ev_idx
         recent_sub_err_ts: List[float] = []
         last_net_probe = 0.0
         network_disconnect_detected = False
         network_disconnect_info: Optional[Dict[str, Any]] = None
+        battle_freeze_detected = False
+        battle_freeze_info: Optional[Dict[str, Any]] = None
+        freeze_watchdog: Optional[BattleFreezeWatchdog] = None
+        if detect_battle_freeze and float(battle_freeze_timeout_sec or 0.0) > 0.0 and task_type != "StartUp":
+            probe_iv = max(5.0, float(battle_freeze_probe_interval_sec or 20.0))
+            freeze_watchdog = BattleFreezeWatchdog(
+                freeze_timeout_sec=float(battle_freeze_timeout_sec),
+                probe_interval_sec=probe_iv,
+                quiet_before_probe_sec=min(20.0, probe_iv),
+                start_ts=t0,
+            )
         battle_active = False
         pre_battle_ready = False
         post_battle_ready = False
@@ -1145,6 +1356,83 @@ class MaaSession:
                                 if probe.get("settlement_stars") is not None:
                                     story_probe_stars = probe.get("settlement_stars")
 
+            if freeze_watchdog is not None and _is_real_adb_str(self.adb_path) and _is_real_adb_str(self.adb_addr):
+                cur_f_len = len(self.events)
+                now_f = time.time()
+                freeze_watchdog.observe_events(self.events[freeze_ev_cursor:cur_f_len], now_ts=now_f)
+                freeze_ev_cursor = cur_f_len
+                if freeze_watchdog.should_probe(now_f):
+                    frame_img = None
+                    try:
+                        frame_img = stage_pilot.adb_screencap_image(
+                            self.adb_path,
+                            self.adb_addr,
+                            timeout=5.0,
+                            cancel_event=self.cancel_event,
+                        )
+                    except OperationCancelledError:
+                        self._emit_log(f"[STOP] 收到取消信号，停止任务 {task_type}...")
+                        self._asst.stop()
+                        cancelled = True
+                        break
+                    except Exception:
+                        frame_img = None
+                    if frame_img is not None:
+                        fst = freeze_watchdog.record_frame(frame_img, now_ts=now_f)
+                        if fst.get("frozen"):
+                            disc_probe = None
+                            try:
+                                disc_probe = stage_pilot.detect_network_disconnect_popup(
+                                    frame_img,
+                                    maa_dir=self.maa_dir,
+                                    use_ocr=True,
+                                    cancel_event=self.cancel_event,
+                                )
+                            except Exception:
+                                disc_probe = None
+                            if isinstance(disc_probe, dict) and disc_probe.get("detected"):
+                                network_disconnect_detected = True
+                                network_disconnect_info = disc_probe
+                                kws = disc_probe.get("matched_keywords") or ["OfflineConfirm"]
+                                self._emit_log(
+                                    f"[NET][掉线拦截] 画面静止复检发现网络掉线弹窗（命中={kws}），"
+                                    f"转交网络自愈重连链路！"
+                                )
+                                self.request_early_stop("network_disconnect")
+                                early_stop_reason = self._early_stop_reason
+                                self._asst.stop()
+                                break
+
+                            shot_str = ""
+                            try:
+                                shot_path = (
+                                    self.base_dir
+                                    / "reports"
+                                    / f"battle_freeze_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                                )
+                                shot_path.parent.mkdir(parents=True, exist_ok=True)
+                                frame_img.save(shot_path)
+                                shot_str = str(shot_path)
+                            except Exception:
+                                shot_str = ""
+
+                            battle_freeze_detected = True
+                            battle_freeze_info = {
+                                **fst,
+                                "task_type": task_type,
+                                "screenshot": shot_str,
+                            }
+                            self._emit_log(
+                                f"[FREEZE][画面卡死拦截] 任务 {task_type} 画面已连续静止 {fst['static_duration']}s"
+                                f"（像素差={fst['diff']}，连续样本={fst['static_samples']}"
+                                + (f"，现场截图={shot_str}" if shot_str else "")
+                                + "），判定为局内画面卡死，立即中止任务链并触发重启自愈！"
+                            )
+                            self.request_early_stop("battle_freeze")
+                            early_stop_reason = self._early_stop_reason
+                            self._asst.stop()
+                            break
+
             if tick_callback is not None:
                 cur_len = len(self.events)
                 batch_evs = self.events[tick_ev_cursor:cur_len]
@@ -1206,6 +1494,8 @@ class MaaSession:
             "story_probe_stars": story_probe_stars,
             "network_disconnect_detected": network_disconnect_detected,
             "network_disconnect_info": network_disconnect_info,
+            "battle_freeze_detected": battle_freeze_detected,
+            "battle_freeze_info": battle_freeze_info,
         }
 
 
@@ -1621,6 +1911,171 @@ def recover_from_network_disconnect(
     }
 
 
+def recover_from_battle_freeze(
+    session_holder: Dict[str, MaaSession],
+    config: Dict[str, Any],
+    max_attempts: int = 2,
+    backoff_seconds: Tuple[float, ...] = (3.0, 6.0),
+    task_type: str = "",
+    freeze_info: Optional[Dict[str, Any]] = None,
+    log_callback: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Closed-loop battle-freeze recovery: force-stop/restart game client -> reconnect MaaSession -> StartUp."""
+    old_sess = session_holder.get("session")
+    log_cb = log_callback or getattr(old_sess, "log_callback", None)
+    eff_cancel = _extract_real_cancel_event(cancel_event if cancel_event is not None else getattr(old_sess, "cancel_event", None))
+    maa_dir = getattr(old_sess, "maa_dir", None)
+    base_dir = getattr(old_sess, "base_dir", None)
+    event_cb = getattr(old_sess, "event_callback", None)
+    last_adb_path = str(getattr(old_sess, "adb_path", "") or "")
+    last_adb_addr = str(getattr(old_sess, "adb_addr", "") or "")
+    spec = get_server_spec(config)
+    eff_max = max(1, int(max_attempts))
+
+    def _log(msg: str) -> None:
+        if log_cb:
+            try:
+                log_cb(msg)
+                return
+            except Exception:
+                pass
+        print(msg)
+
+    dur = (freeze_info or {}).get("static_duration", "?")
+    last_err = "battle_freeze"
+    restarted_client = False
+
+    for attempt in range(1, eff_max + 1):
+        if eff_cancel is not None and eff_cancel.is_set():
+            return {"ok": False, "cancelled": True, "attempts": attempt - 1, "restarted_client": restarted_client}
+
+        _log(
+            f"[FREEZE][自愈 {attempt}/{eff_max}] 检测到画面卡死（静止={dur}s，任务={task_type or '-'}），"
+            f"正在关闭旧会话并强制重启游戏客户端 ({spec['package']})..."
+        )
+        cur_old = session_holder.get("session")
+        if cur_old is not None:
+            try:
+                cur_old.close()
+            except Exception:
+                pass
+
+        if _is_real_adb_str(last_adb_path) and _is_real_adb_str(last_adb_addr):
+            try:
+                restarted_client = bool(
+                    _force_restart_game_client(
+                        config,
+                        last_adb_path,
+                        last_adb_addr,
+                        cancel_event=eff_cancel,
+                        log_callback=_log,
+                    )
+                )
+            except OperationCancelledError:
+                return {"ok": False, "cancelled": True, "attempts": attempt, "restarted_client": restarted_client}
+        else:
+            last_err = "缺少有效 ADB 连接信息，无法重启游戏客户端"
+            break
+
+        wait_s = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)] if backoff_seconds else 3.0
+        if wait_s > 0 and wait_interruptible(wait_s, cancel_event=eff_cancel, step=0.25):
+            return {"ok": False, "cancelled": True, "attempts": attempt, "restarted_client": restarted_client}
+
+        if maa_dir is None:
+            last_err = "缺少 maa_dir，无法重建 MaaSession"
+            break
+
+        new_sess = MaaSession(
+            maa_dir=Path(maa_dir),
+            config=config,
+            base_dir=Path(base_dir) if base_dir is not None else None,
+            event_callback=event_cb,
+            log_callback=log_cb,
+            cancel_event=eff_cancel,
+        )
+        if not new_sess.connect():
+            last_err = "MaaSession.connect 重连失败"
+            _log(f"[WARN][FREEZE][自愈 {attempt}/{eff_max}] {last_err}，准备重试...")
+            try:
+                new_sess.close()
+            except Exception:
+                pass
+            continue
+
+        if _is_real_adb_str(getattr(new_sess, "adb_path", "")):
+            last_adb_path = str(new_sess.adb_path)
+        if _is_real_adb_str(getattr(new_sess, "adb_addr", "")):
+            last_adb_addr = str(new_sess.adb_addr)
+
+        try:
+            st_res = new_sess.run_single_task(
+                "StartUp",
+                {"client_type": spec["client_type"], "start_game_enabled": True},
+                timeout_sec=180,
+                detect_network_disconnect=False,
+            )
+        except TypeError:
+            st_res = new_sess.run_single_task(
+                "StartUp",
+                {"client_type": spec["client_type"], "start_game_enabled": True},
+                timeout_sec=180,
+            )
+        if st_res.get("cancelled") or (eff_cancel is not None and eff_cancel.is_set()):
+            try:
+                new_sess.close()
+            except Exception:
+                pass
+            return {"ok": False, "cancelled": True, "attempts": attempt, "restarted_client": restarted_client}
+
+        if st_res.get("ok"):
+            session_holder["session"] = new_sess
+            session_holder["session_lost"] = False
+            session_holder["freeze_recovery_failed"] = False
+            _log(f"[FREEZE][自愈 {attempt}/{eff_max}] 客户端重启并完成 StartUp 登录，已恢复健康运行状态！")
+            return {
+                "ok": True,
+                "cancelled": False,
+                "attempts": attempt,
+                "restarted_client": restarted_client,
+                "freeze_info": freeze_info,
+            }
+
+        last_err = str(st_res.get("error_reason") or "StartUp 返回失败")
+        _log(f"[WARN][FREEZE][自愈 {attempt}/{eff_max}] StartUp 未成功 ({last_err})。")
+        try:
+            new_sess.close()
+        except Exception:
+            pass
+
+    shot_str = str((freeze_info or {}).get("screenshot", "") or "")
+    if not shot_str and _is_real_adb_str(last_adb_path) and _is_real_adb_str(last_adb_addr):
+        root_dir = Path(base_dir) if base_dir is not None else get_base_dir()
+        shot_path = root_dir / "reports" / f"freeze_recovery_failed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        if capture_adb_screenshot(last_adb_path, last_adb_addr, shot_path, cancel_event=eff_cancel):
+            shot_str = str(shot_path)
+
+    fail_msg = (
+        f"[FREEZE][自愈失败] 连续 {eff_max} 次画面卡死重启恢复均失败（任务={task_type or '-'}，原因={last_err}"
+        + (f"，现场截图={shot_str}" if shot_str else "")
+        + "），建议将模拟器渲染模式切换为 DirectX 后重试，任务已优雅中止。"
+    )
+    _log(fail_msg)
+    session_holder["session_lost"] = True
+    session_holder["freeze_recovery_failed"] = True
+    session_holder["freeze_recovery_error"] = fail_msg
+    session_holder["freeze_recovery_screenshot"] = shot_str
+    return {
+        "ok": False,
+        "cancelled": False,
+        "failed": True,
+        "attempts": eff_max,
+        "restarted_client": restarted_client,
+        "screenshot": shot_str,
+        "error": fail_msg,
+    }
+
+
 def run_task_with_recovery(
     session_holder: Dict[str, MaaSession],
     task_type: str,
@@ -1632,37 +2087,99 @@ def run_task_with_recovery(
     max_network_attempts: int = 3,
     allow_network_recovery: bool = True,
     network_backoff_seconds: Tuple[float, ...] = (3.0, 6.0, 10.0),
+    detect_battle_freeze: bool = False,
+    battle_freeze_timeout_sec: float = 120.0,
+    allow_battle_freeze_recovery: bool = True,
+    max_freeze_cycles: int = 3,
 ) -> Dict[str, Any]:
-    """Execute task with unified network disconnect detection & closed-loop recovery (never loops on stage errors)."""
+    """Execute task with unified network disconnect & battle-freeze closed-loop recovery (never loops on stage errors)."""
     res: Dict[str, Any] = {}
     max_net_cycles = max(1, int(max_retries)) if allow_network_recovery else 0
+    eff_max_freeze = max(0, int(max_freeze_cycles)) if (detect_battle_freeze and allow_battle_freeze_recovery) else 0
     net_cycles_used = 0
+    freeze_cycles_used = 0
     recovered_once = False
-    max_loop = max(int(max_retries), max_net_cycles) + 1
+    max_loop = max(int(max_retries), max_net_cycles) + eff_max_freeze + 1
 
     for _attempt in range(max_loop):
         cur_sess = session_holder["session"]
         log_cb = getattr(cur_sess, "log_callback", None)
         eff_cancel = _extract_real_cancel_event(getattr(cur_sess, "cancel_event", None))
 
+        call_kwargs: Dict[str, Any] = {"timeout_sec": timeout_sec}
         if tick_callback is not None:
-            try:
-                res = cur_sess.run_single_task(task_type, params, timeout_sec=timeout_sec, tick_callback=tick_callback)
-            except TypeError:
+            call_kwargs["tick_callback"] = tick_callback
+        if detect_battle_freeze and float(battle_freeze_timeout_sec or 0.0) > 0.0:
+            call_kwargs["detect_battle_freeze"] = True
+            call_kwargs["battle_freeze_timeout_sec"] = float(battle_freeze_timeout_sec)
+        try:
+            res = cur_sess.run_single_task(task_type, params, **call_kwargs)
+        except TypeError:
+            if tick_callback is not None:
+                try:
+                    res = cur_sess.run_single_task(task_type, params, timeout_sec=timeout_sec, tick_callback=tick_callback)
+                except TypeError:
+                    res = cur_sess.run_single_task(task_type, params, timeout_sec=timeout_sec)
+            else:
                 res = cur_sess.run_single_task(task_type, params, timeout_sec=timeout_sec)
-        else:
-            res = cur_sess.run_single_task(task_type, params, timeout_sec=timeout_sec)
 
         if res.get("cancelled") or (eff_cancel is not None and eff_cancel.is_set()):
             return res
+
+        is_freeze = bool(res.get("battle_freeze_detected") or res.get("early_stop_reason") == "battle_freeze")
+        if is_freeze:
+            if allow_battle_freeze_recovery and freeze_cycles_used < eff_max_freeze:
+                freeze_cycles_used += 1
+                frec = recover_from_battle_freeze(
+                    session_holder,
+                    config,
+                    task_type=task_type,
+                    freeze_info=res.get("battle_freeze_info"),
+                    log_callback=log_cb,
+                    cancel_event=eff_cancel,
+                )
+                if frec.get("cancelled"):
+                    out_fc = dict(res)
+                    out_fc["ok"] = False
+                    out_fc["cancelled"] = True
+                    return out_fc
+                if frec.get("ok"):
+                    if log_cb:
+                        try:
+                            log_cb(f"[FREEZE] 客户端重启与 StartUp 登录已完成，自动续跑被中断的任务 {task_type}...")
+                        except Exception:
+                            pass
+                    continue
+                out_ff = dict(res)
+                out_ff["ok"] = False
+                out_ff["freeze_recovery_failed"] = True
+                out_ff["freeze_recovery"] = frec
+                out_ff["battle_freeze_recoveries"] = freeze_cycles_used
+                out_ff["error"] = str(frec.get("error") or "[FREEZE][自愈失败] 画面卡死重启恢复失败")
+                if frec.get("screenshot"):
+                    out_ff["recovery_screenshot"] = frec["screenshot"]
+                return out_ff
+            out_fl = dict(res)
+            out_fl["ok"] = False
+            out_fl["freeze_recovery_failed"] = True
+            out_fl["battle_freeze_recoveries"] = freeze_cycles_used
+            out_fl["error"] = (
+                f"[FREEZE][自愈上限] 任务 {task_type} 画面卡死次数已达自愈上限 ({eff_max_freeze})，"
+                "建议切换 MuMu 渲染模式为 DirectX 后重试。"
+            )
+            return out_fl
 
         is_disconnect, disc_reason, disc_probe = _inspect_task_network_disconnect(
             res, cur_sess, task_type=task_type, cancel_event=eff_cancel, log_callback=log_cb
         )
         if res.get("ok") and not is_disconnect:
-            if recovered_once:
+            if recovered_once or freeze_cycles_used > 0:
                 out_ok = dict(res)
-                out_ok["network_recovered"] = True
+                if recovered_once:
+                    out_ok["network_recovered"] = True
+                if freeze_cycles_used > 0:
+                    out_ok["battle_freeze_recovered"] = True
+                    out_ok["battle_freeze_recoveries"] = freeze_cycles_used
                 return out_ok
             return res
 
@@ -4116,6 +4633,10 @@ def resolve_roguelike_settings(
         "auto_claim_rewards": bool(_pick_first_present(ov.get("auto_claim_rewards"), rl_cfg.get("auto_claim_rewards"), default=True)),
         "auto_upgrade_tech_tree": bool(_pick_first_present(ov.get("auto_upgrade_tech_tree"), rl_cfg.get("auto_upgrade_tech_tree"), default=True)),
         "timeout_sec": max(0, int(_pick_first_present(ov.get("timeout_sec"), rl_cfg.get("timeout_sec"), default=0))),
+        "battle_freeze_timeout_sec": max(
+            0,
+            int(_pick_first_present(ov.get("battle_freeze_timeout_sec"), rl_cfg.get("battle_freeze_timeout_sec"), default=120)),
+        ),
     }
 
 
@@ -4549,6 +5070,9 @@ def run_roguelike_task(
 
         tick_cb = _on_tick
 
+    freeze_timeout_sec = int(resolved.get("battle_freeze_timeout_sec", 120))
+    detect_freeze = freeze_timeout_sec > 0
+
     res = run_task_with_recovery(
         session_holder,
         "Roguelike",
@@ -4556,7 +5080,28 @@ def run_roguelike_task(
         config,
         timeout_sec=timeout_sec,
         tick_callback=tick_cb,
+        detect_battle_freeze=detect_freeze,
+        battle_freeze_timeout_sec=freeze_timeout_sec,
     )
+
+    if res.get("freeze_recovery_failed") or session_holder.get("freeze_recovery_failed"):
+        return {
+            "ok": False,
+            "cancelled": False,
+            "freeze_recovery_failed": True,
+            "error": str(res.get("error") or session_holder.get("freeze_recovery_error") or "[FREEZE][自愈失败] 画面卡死重启恢复失败"),
+            "recovery_screenshot": str(res.get("recovery_screenshot") or session_holder.get("freeze_recovery_screenshot") or ""),
+            "theme": theme,
+            "mode_label": resolved["mode_label"],
+            "params": params,
+            "capabilities": caps,
+            "metrics": extract_roguelike_metrics(res),
+            "battle_freeze_recoveries": int(res.get("battle_freeze_recoveries", 0) or 0),
+            "post_settlement": {
+                "skipped": True,
+                "skipped_reason": "roguelike_freeze_recovery_failed",
+            },
+        }
 
     if res.get("network_recovery_failed") or session_holder.get("network_recovery_failed"):
         return {
@@ -4645,6 +5190,8 @@ def run_roguelike_task(
                 config,
                 timeout_sec=timeout_sec,
                 tick_callback=tick_cb,
+                detect_battle_freeze=detect_freeze,
+                battle_freeze_timeout_sec=freeze_timeout_sec,
             )
         else:
             break
@@ -4690,9 +5237,42 @@ def run_roguelike_task(
             metrics["ok"] = bool(res_resume.get("ok", False))
             metrics["cancelled"] = bool(res_resume.get("cancelled", False))
 
+    # Detect StartActionReCheck exec_times == max_times abort (e.g. game restarted back to Home mid-run)
+    recheck_limit_abort = False
+    if metrics.get("runs_started", 0) == 0 and metrics.get("settlements", 0) == 0:
+        for ev in res.get("events", []) or []:
+            if ev.get("message") != "SubTaskExtraInfo":
+                continue
+            d = ev.get("details", {}) if isinstance(ev.get("details"), dict) else {}
+            det = d.get("details", {}) if isinstance(d.get("details"), dict) else d
+            tname = str(det.get("task", "") or "")
+            ex_t = det.get("exec_times")
+            mx_t = det.get("max_times")
+            if (
+                "StartActionReCheck" in tname
+                and isinstance(ex_t, int)
+                and isinstance(mx_t, int)
+                and mx_t > 0
+                and ex_t >= mx_t
+            ):
+                recheck_limit_abort = True
+                break
+
     # Post-settlement reward claiming & tech-tree auto-upgrade
     post_settlement: Dict[str, Any] = {"skipped": True}
-    if metrics.get("timed_out"):
+    if res.get("freeze_recovery_failed") or session_holder.get("freeze_recovery_failed"):
+        post_settlement = {
+            "skipped": True,
+            "skipped_reason": "roguelike_freeze_recovery_failed",
+        }
+        _log("[RL-POST] 集成战略因画面卡死自愈失败中止，跳过局后大厅领奖与科技树加点。")
+    elif recheck_limit_abort:
+        post_settlement = {
+            "skipped": True,
+            "skipped_reason": "roguelike_aborted_on_recheck_limit",
+        }
+        _log("[RL-POST] 检测到 MAA 因 StartActionReCheck 达到重试上限退出（可能发生了游戏重启回大厅），跳过局后大厅领奖与科技树加点。")
+    elif metrics.get("timed_out"):
         post_settlement = {
             "skipped": True,
             "skipped_reason": "roguelike_timed_out_in_run",
@@ -4735,6 +5315,7 @@ def run_roguelike_task(
         "guide_retry_triggered": guide_retry_triggered,
         "recovery_retries": recovery_retries,
         "subpanel_escapes": subpanel_escapes,
+        "battle_freeze_recoveries": int(res.get("battle_freeze_recoveries", 0) or 0),
         "ai_copilot_enabled": ai_enabled,
         "boss_decision": boss_decision_dict,
         "ai_decisions": list(copilot.decision_history) if copilot is not None else [],
