@@ -2143,5 +2143,196 @@ class RealDeviceRoguelikeRegressionTests(unittest.TestCase):
         self.assertEqual(sleeps_c.count(0.6), 1)
 
 
+class LevelRewardThreeTierRecoveryTests(unittest.TestCase):
+    def test_level_reward_tier1_fuzzy_recovers_single_char_ocr_misread(self):
+        # Exact live 1080p WinOCR misread on Sarkaz red/black top-right banner: '假说辑录' -> '假说辑是'
+        boxes_live_misread = [
+            {"text": "^ 《 155 假 说 辑 是", "compact": "^《155假说辑是", "cx": 1103, "cy": 47},
+            {"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594},
+        ]
+        hit = roguelike_ai_copilot.resolve_lobby_level_reward_entry(boxes_live_misread, configured_theme="Sarkaz")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["theme"], "Sarkaz")
+        self.assertEqual(hit["match_stage"], "fullscreen_ocr_fuzzy")
+        self.assertEqual((hit["box"]["cx"], hit["box"]["cy"]), (1103, 47))
+        self.assertEqual(
+            roguelike_ai_copilot.detect_lobby_theme_from_boxes(boxes_live_misread, preferred_theme="Sarkaz"),
+            "Sarkaz",
+        )
+
+        # Also recovers 3-of-4 misreads on other themes (e.g. BlackFlow '源流堆栈' -> '源流堆机')
+        boxes_bf = [{"text": "LV 88 源流堆机", "compact": "LV88源流堆机", "cx": 1110, "cy": 54}]
+        hit_bf = roguelike_ai_copilot.resolve_lobby_level_reward_entry(boxes_bf, configured_theme="Sarkaz")
+        self.assertIsNotNone(hit_bf)
+        self.assertEqual(hit_bf["theme"], "BlackFlow")
+        self.assertTrue(hit_bf["matched_via_fallback"])
+
+        # Negative cases: 2-char partial, out-of-ROI, or blacklisted text MUST NOT match
+        bad_cases = [
+            [{"text": "155 假说", "compact": "155假说", "cx": 1103, "cy": 47}],
+            [{"text": "假说辑是", "compact": "假说辑是", "cx": 220, "cy": 420}],
+            [{"text": "蚀刻章套组", "compact": "蚀刻章套组", "cx": 1103, "cy": 47}],
+        ]
+        for bad in bad_cases:
+            self.assertIsNone(roguelike_ai_copilot.resolve_lobby_level_reward_entry(bad, configured_theme="Sarkaz"))
+
+    def test_level_reward_tier2_local_enhanced_ocr_recovers_when_fullscreen_misses(self):
+        sarkaz_img = _make_synthetic_sarkaz_red_black_lobby()
+        ocr_calls = []
+
+        def _fake_ocr(im, *args, **kwargs):
+            idx = len(ocr_calls)
+            ocr_calls.append((im.size, kwargs))
+            if idx == 0:
+                # Tier 1 full-screen OCR: misses top-right completely (0 boxes in top-right)
+                return [
+                    {"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594},
+                    {"text": "常规行动", "compact": "常规行动", "cx": 858, "cy": 658},
+                ]
+            if idx == 1:
+                # Tier 2 Stream A (top-right 2.5x red_suppressed crop): cleanly reads '假说辑录'
+                # ROI (0.67, 0.0, 1.0, 0.22) -> local (700, 220) maps inside (860..1280, 0..160)
+                return [{"text": "假说辑录", "compact": "假说辑录", "cx": 700, "cy": 220}]
+            if idx == 2:
+                return [{"text": "全部领取", "compact": "全部领取", "cx": 1120, "cy": 640}]
+            if idx == 3:
+                return [{"text": "获得物资", "compact": "获得物资", "cx": 640, "cy": 220}]
+            if idx == 4:
+                return [{"text": "已全部领取", "compact": "已全部领取", "cx": 1120, "cy": 640}]
+            return [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}]
+
+        taps = []
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(stage_pilot, "adb_screencap_image", return_value=sarkaz_img), \
+                 patch.object(stage_pilot, "find_text_boxes_via_ocr", side_effect=_fake_ocr), \
+                 patch.object(stage_pilot, "adb_tap_norm", side_effect=lambda a, b, x, y, *r, **kw: taps.append((x, y)) or True), \
+                 patch("time.sleep"):
+                res = roguelike_ai_copilot.claim_roguelike_rewards(
+                    "adb.exe", "127.0.0.1:16384", Path(tmp), theme="Sarkaz", log_callback=logs.append
+                )
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["level_entry_found"])
+        self.assertEqual(res.get("level_entry_stage"), "local_ocr_red_suppressed")
+        self.assertEqual(res["level_rewards_claimed"], 1)
+        # First tap must be mapped top-right entry inside LEVEL_REWARD_PRIMARY_ROI
+        self.assertTrue(860 <= taps[0][0] <= 1280 and 0 <= taps[0][1] <= 160, f"taps={taps}")
+        self.assertIn((1120, 640), taps)
+        self.assertTrue(any("去红通道放大OCR" in ln for ln in logs))
+
+    def test_level_reward_tier3_anchor_fallback_and_theme_select_guard(self):
+        sarkaz_img = _make_synthetic_sarkaz_red_black_lobby()
+
+        # Case A: Tier 1 & Tier 2 OCR all miss top-right, confirmed lobby -> Tier 3 taps (1085, 58), verifies, claims!
+        ocr_seq_a = [
+            [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}],  # Tier 1 FS
+            [],  # Tier 2 red_suppressed
+            [],  # Tier 2 gray_adapt
+            [],  # Tier 2 clahe_gray
+            [{"text": "一键领取", "compact": "一键领取", "cx": 1080, "cy": 640}],  # Tier 3 verify + claim (reused!)
+            [{"text": "已全部领取", "compact": "已全部领取", "cx": 1080, "cy": 640}],  # Claim loop done
+            [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}],  # Return to lobby
+            [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}],  # Commission scan (ended theme)
+        ]
+        it_a = iter(ocr_seq_a)
+        taps_a = []
+        logs_a = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(stage_pilot, "adb_screencap_image", return_value=sarkaz_img), \
+                 patch.object(stage_pilot, "find_text_boxes_via_ocr", side_effect=lambda *a, **kw: next(it_a, [])), \
+                 patch.object(stage_pilot, "adb_tap_norm", side_effect=lambda a, b, x, y, *r, **kw: taps_a.append((x, y)) or True), \
+                 patch("time.sleep"):
+                res_a = roguelike_ai_copilot.claim_roguelike_rewards(
+                    "adb.exe",
+                    "127.0.0.1:16384",
+                    Path(tmp),
+                    theme="Sarkaz",
+                    lobby_confirmed_theme="Sarkaz",
+                    log_callback=logs_a.append,
+                )
+        self.assertTrue(res_a["ok"])
+        self.assertTrue(res_a["level_entry_found"])
+        self.assertEqual(res_a.get("level_entry_stage"), "theme_anchor_fallback")
+        self.assertEqual(res_a["level_rewards_claimed"], 1)
+        self.assertEqual(taps_a[0], (1085, 58))
+        self.assertIn((1080, 640), taps_a)
+        self.assertTrue(any("主题锚点兜底" in ln for ln in logs_a))
+
+        # Case B: Theme Selection page MUST block Tier 2 & Tier 3 completely (zero taps!)
+        theme_sel_boxes = [
+            {"text": "进入主题", "compact": "进入主题", "cx": 1060, "cy": 620},
+            {"text": "添加到终端", "compact": "添加到终端", "cx": 860, "cy": 620},
+        ]
+        taps_b = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(stage_pilot, "adb_screencap_image", return_value=sarkaz_img), \
+                 patch.object(stage_pilot, "find_text_boxes_via_ocr", return_value=theme_sel_boxes), \
+                 patch.object(stage_pilot, "adb_tap_norm", side_effect=lambda a, b, x, y, *r, **kw: taps_b.append((x, y)) or True), \
+                 patch("time.sleep"):
+                res_b = roguelike_ai_copilot.claim_roguelike_rewards(
+                    "adb.exe",
+                    "127.0.0.1:16384",
+                    Path(tmp),
+                    theme="Sarkaz",
+                    lobby_confirmed_theme="Sarkaz",
+                )
+        self.assertFalse(res_b["level_entry_found"])
+        self.assertEqual(taps_b, [])
+
+        # Case C: Tier 3 anchor tap fails to leave lobby -> aborts cleanly without tapping '<' (64, 40)
+        ocr_seq_c = [
+            [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}],  # Tier 1 FS
+            [], [], [],  # Tier 2 misses
+            [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}],  # Still in lobby after anchor tap!
+            [{"text": "开始探险", "compact": "开始探险", "cx": 1120, "cy": 594}],  # Commission scan
+        ]
+        it_c = iter(ocr_seq_c)
+        taps_c = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(stage_pilot, "adb_screencap_image", return_value=sarkaz_img), \
+                 patch.object(stage_pilot, "find_text_boxes_via_ocr", side_effect=lambda *a, **kw: next(it_c, [])), \
+                 patch.object(stage_pilot, "adb_tap_norm", side_effect=lambda a, b, x, y, *r, **kw: taps_c.append((x, y)) or True), \
+                 patch("time.sleep"):
+                res_c = roguelike_ai_copilot.claim_roguelike_rewards(
+                    "adb.exe",
+                    "127.0.0.1:16384",
+                    Path(tmp),
+                    theme="Sarkaz",
+                    lobby_confirmed_theme="Sarkaz",
+                )
+        self.assertFalse(res_c["level_entry_found"])
+        self.assertEqual(res_c["level_rewards_claimed"], 0)
+        self.assertNotIn((64, 40), taps_c)
+
+    def test_reward_page_dismisses_obtain_supplies_and_uses_binarized_fallback(self):
+        rendered_page = _make_synthetic_sarkaz_red_black_lobby()
+        ocr_flags = []
+
+        def _ocr(im, *args, **kwargs):
+            idx = len(ocr_flags)
+            ocr_flags.append(bool(kwargs.get("include_binarized", False)))
+            if idx == 0:
+                return []  # Normal OCR misses low-contrast button on rendered UI
+            if idx == 1:
+                # Binarized fallback recovers '全部领取'
+                return [{"text": "全部领取", "compact": "全部领取", "cx": 1100, "cy": 650}]
+            if idx == 2:
+                return [{"text": "获得物资", "compact": "获得物资", "cx": 640, "cy": 240}]
+            return [{"text": "已全部领取", "compact": "已全部领取", "cx": 1100, "cy": 650}]
+
+        taps = []
+        with patch.object(stage_pilot, "adb_screencap_image", return_value=rendered_page), \
+             patch.object(stage_pilot, "find_text_boxes_via_ocr", side_effect=_ocr), \
+             patch.object(stage_pilot, "adb_tap_norm", side_effect=lambda a, b, x, y, *r, **kw: taps.append((x, y)) or True), \
+             patch("time.sleep"):
+            claimed = roguelike_ai_copilot._claim_all_on_current_reward_page("adb.exe", "127.0.0.1:16384")
+
+        self.assertEqual(claimed, 1)
+        self.assertEqual(ocr_flags[:2], [False, True])
+        self.assertIn((1100, 650), taps)
+        self.assertGreaterEqual(taps.count((640, 620)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

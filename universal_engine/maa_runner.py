@@ -686,6 +686,33 @@ def send_webhook_notification(
         return {"sent": False, "error": str(exc)}
 
 
+_ROGUELIKE_BENIGN_PROBE_SUBTASKS: Tuple[str, ...] = (
+    "roguelike@hpflag",
+    "roguelike@tutorialbutton",
+    "stagetraderrefresh",
+    "waitforstartbuttonclicked",
+)
+
+
+def _is_benign_roguelike_probe_subtask_error(details: Dict[str, Any]) -> bool:
+    """Return True when a MaaCore SubTaskError is an expected zero-retry Roguelike UI probe miss."""
+    if not isinstance(details, dict):
+        return False
+    if str(details.get("taskchain", "") or "").strip().lower() != "roguelike":
+        return False
+    if str(details.get("subtask", "") or "").strip() != "ProcessTask":
+        return False
+    if str(details.get("pre_task", "") or "").strip():
+        return False
+    first = details.get("first")
+    if not isinstance(first, list) or not first:
+        return False
+    return all(
+        any(tok in str(item or "").strip().lower() for tok in _ROGUELIKE_BENIGN_PROBE_SUBTASKS)
+        for item in first
+    )
+
+
 class MaaSession:
     """Single MaaCore.dll Asst session with live callback streaming, log slicing, and cancellation."""
 
@@ -843,6 +870,8 @@ class MaaSession:
         return bool(ok)
 
     def _handle_live_event(self, m: str, d: Dict[str, Any]) -> None:
+        if m == "SubTaskError" and _is_benign_roguelike_probe_subtask_error(d):
+            return
         if m in ("TaskChainError", "SubTaskError", "InternalError", "InitFailed",
                  "TaskChainStart", "TaskChainCompleted", "TaskChainStopped", "AllTasksCompleted"):
             self._emit_log(f"[MAA:{m}] {json.dumps(d, ensure_ascii=False)[:220]}")
@@ -1012,7 +1041,7 @@ class MaaSession:
                 self._emit_log(f"[STOP] 触发快速中止 ({early_stop_reason})，停止任务 {task_type}...")
                 self._asst.stop()
                 break
-            if time.time() - t0 > timeout_sec:
+            if timeout_sec > 0 and (time.time() - t0 > timeout_sec):
                 self._emit_log(f"[WARN] 任务 {task_type} 超时 ({timeout_sec}s)，主动停止。")
                 self._asst.stop()
                 timed_out = True
@@ -1034,6 +1063,8 @@ class MaaSession:
                     elif m == "SubTaskExtraInfo" and d.get("what") in ("StageDrops", "ProductOfFacility", "FightTimes"):
                         recent_sub_err_ts.clear()
                     elif m == "SubTaskError":
+                        if _is_benign_roguelike_probe_subtask_error(d):
+                            continue
                         ev_ts = float(ev.get("ts") or now_ts)
                         recent_sub_err_ts = [ts for ts in recent_sub_err_ts if (now_ts - ts) <= 45.0]
                         recent_sub_err_ts.append(ev_ts)
@@ -1154,7 +1185,7 @@ class MaaSession:
         sub_errors = [
             ev["details"]
             for ev in new_events
-            if ev["message"] == "SubTaskError"
+            if ev["message"] == "SubTaskError" and not _is_benign_roguelike_probe_subtask_error(ev["details"])
         ]
 
         return {
@@ -4084,7 +4115,7 @@ def resolve_roguelike_settings(
         "boss_prts_assist": bool(_pick_first_present(ov.get("boss_prts_assist"), rl_cfg.get("boss_prts_assist"), default=True)),
         "auto_claim_rewards": bool(_pick_first_present(ov.get("auto_claim_rewards"), rl_cfg.get("auto_claim_rewards"), default=True)),
         "auto_upgrade_tech_tree": bool(_pick_first_present(ov.get("auto_upgrade_tech_tree"), rl_cfg.get("auto_upgrade_tech_tree"), default=True)),
-        "timeout_sec": int(_pick_first_present(ov.get("timeout_sec"), rl_cfg.get("timeout_sec"), default=7200)),
+        "timeout_sec": max(0, int(_pick_first_present(ov.get("timeout_sec"), rl_cfg.get("timeout_sec"), default=0))),
     }
 
 
@@ -4467,10 +4498,11 @@ def run_roguelike_task(
     if ai_enabled and boss_prts and not user_forced_stop_boss:
         params["stop_at_final_boss"] = True
 
+    timeout_disp = "不限时" if timeout_sec <= 0 else f"{timeout_sec}s"
     _log(
         f"[ROGUELIKE] 启动集成战略任务 | 主题={theme} | 模式={params['mode']}({resolved['mode_label']}) | "
         f"分队={params.get('squad')} | 职业组={params.get('roles')} | 核心干员={params.get('core_char') or '自动'} | "
-        f"AI辅助={ai_enabled} | 继承gui.new.json={resolved['loaded_from_gui_config']}"
+        f"总超时={timeout_disp} | AI辅助={ai_enabled} | 继承gui.new.json={resolved['loaded_from_gui_config']}"
     )
 
     guide_popups_dismissed = 0
@@ -4660,7 +4692,13 @@ def run_roguelike_task(
 
     # Post-settlement reward claiming & tech-tree auto-upgrade
     post_settlement: Dict[str, Any] = {"skipped": True}
-    if (
+    if metrics.get("timed_out"):
+        post_settlement = {
+            "skipped": True,
+            "skipped_reason": "roguelike_timed_out_in_run",
+        }
+        _log("[RL-POST] 集成战略因达到总超时上限主动停止，当前可能仍在局内界面，跳过局后大厅领奖与科技树加点。")
+    elif (
         not metrics.get("cancelled")
         and not (eff_cancel and eff_cancel.is_set())
         and (resolved["auto_claim_rewards"] or resolved["auto_upgrade_tech_tree"])

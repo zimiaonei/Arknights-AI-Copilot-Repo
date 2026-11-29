@@ -289,7 +289,7 @@ DEFAULT_LAUNCHER_CONFIG: Dict[str, Any] = {
             "combat_stats",
             "shop_refresh",
         ],
-        "timeout_sec": 7200,
+        "timeout_sec": 0,
     },
     "reclamation": {
         "use_gui_config": True,

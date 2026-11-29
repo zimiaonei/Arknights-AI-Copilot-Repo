@@ -1000,6 +1000,10 @@
       if ($('set-rl-roles')) $('set-rl-roles').value = rl.roles !== undefined ? rl.roles : (cfg.rl_roles !== undefined ? cfg.rl_roles : '');
       if ($('set-rl-core-char')) $('set-rl-core-char').value = rl.core_char !== undefined ? rl.core_char : (cfg.rl_core_char !== undefined ? cfg.rl_core_char : '');
       if ($('set-rl-starts')) $('set-rl-starts').value = rl.starts_count != null ? rl.starts_count : (cfg.rl_starts_count != null ? cfg.rl_starts_count : '');
+      if ($('set-rl-task-timeout')) {
+        var rlTaskTo = rl.timeout_sec != null ? rl.timeout_sec : (cfg.rl_task_timeout_sec != null ? cfg.rl_task_timeout_sec : 0);
+        $('set-rl-task-timeout').value = rlTaskTo;
+      }
 
       if ($('set-sw-rl-ai')) $('set-sw-rl-ai').checked = rl.ai_copilot_enabled != null ? Boolean(rl.ai_copilot_enabled) : Boolean(cfg.rl_ai_copilot);
       if ($('set-sw-rl-timeout-fallback')) $('set-sw-rl-timeout-fallback').checked = rl.ai_auto_fallback_on_timeout != null ? (rl.ai_auto_fallback_on_timeout !== false) : (cfg.rl_timeout_fallback !== false);
@@ -1140,6 +1144,7 @@
         roles: ($('set-rl-roles') ? $('set-rl-roles').value : '').trim(),
         core_char: ($('set-rl-core-char') ? $('set-rl-core-char').value : '').trim(),
         starts_count: $('set-rl-starts') && $('set-rl-starts').value.trim() ? parseInt($('set-rl-starts').value.trim(), 10) : null,
+        timeout_sec: $('set-rl-task-timeout') && $('set-rl-task-timeout').value.trim() !== '' ? Math.max(0, parseInt($('set-rl-task-timeout').value.trim(), 10) || 0) : 0,
         ai_copilot_enabled: $('set-sw-rl-ai') ? $('set-sw-rl-ai').checked : false,
         ai_auto_fallback_on_timeout: $('set-sw-rl-timeout-fallback') ? $('set-sw-rl-timeout-fallback').checked : true,
         ai_decision_timeout_sec: parseFloat($('set-rl-timeout') ? $('set-rl-timeout').value : '45') || 45.0,

@@ -216,6 +216,7 @@
           roles: '',
           core_char: '维什戴尔',
           starts_count: null,
+          timeout_sec: 0,
           ai_copilot_enabled: true,
           ai_auto_fallback_on_timeout: true,
           ai_decision_timeout_sec: 45,

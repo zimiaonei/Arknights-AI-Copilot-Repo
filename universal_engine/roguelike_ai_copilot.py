@@ -49,6 +49,8 @@ TECH_TREE_LEFT_VALID_ROI: Tuple[int, int, int, int] = (0, 80, 620, 560)
 TECH_TREE_LOCAL_OCR_ROI_NORM: Tuple[float, float, float, float] = (0.01, 0.25, 0.28, 0.75)
 TECH_TREE_POINTS_BAND_Y_NORM: Tuple[float, float] = (0.35, 0.50)
 TECH_TREE_LOCAL_OCR_UPSCALE: float = 2.5
+LEVEL_REWARD_LOCAL_OCR_ROI_NORM: Tuple[float, float, float, float] = (0.67, 0.0, 1.0, 0.22)
+LEVEL_REWARD_LOCAL_OCR_UPSCALE: float = 2.5
 
 TECH_TREE_ENTRY_BLACKLIST: Tuple[str, ...] = (
     "前瞻性投资系统",
@@ -549,6 +551,7 @@ _REWARD_CLAIM_BUTTON_TEXTS: Tuple[str, ...] = (
     "一键领取",
     "全部领取",
     "领取全部",
+    "立即领取",
     "可领取",
     "领取奖励",
     "领取",
@@ -564,6 +567,7 @@ _REWARD_ALREADY_CLAIMED_TEXTS: Tuple[str, ...] = (
 )
 
 _REWARD_DISMISS_TEXTS: Tuple[str, ...] = (
+    "获得物资",
     "获得物品",
     "获得奖励",
     "点击任意处继续",
@@ -2520,15 +2524,72 @@ def _verify_entered_tech_tree_panel(
     return {"ok": False, "wrong_panel": "unconfirmed_panel", "returned": False, "img": verify_img, "boxes": verify_boxes}
 
 
+def _fuzzy_match_level_reward_keyword(text: str, keyword: str) -> bool:
+    """Allow 1 single-char OCR misread/drop inside a >=4-char level-reward title (e.g. '假说辑录' -> '假说辑是'/'假说辑求')."""
+    txt = re.sub(r"\s+", "", str(text or ""))
+    kw = re.sub(r"\s+", "", str(keyword or ""))
+    if len(kw) < 4 or len(txt) < len(kw) - 1:
+        return False
+    if kw in txt:
+        return True
+    max_span = len(kw) + 2
+    for skip_idx in range(len(kw)):
+        sub = kw[:skip_idx] + kw[skip_idx + 1 :]
+        start_search = 0
+        while True:
+            first_pos = txt.find(sub[0], start_search)
+            if first_pos < 0:
+                break
+            cur_pos = first_pos
+            matched = True
+            for ch in sub[1:]:
+                nxt = txt.find(ch, cur_pos + 1)
+                if nxt < 0 or (nxt - first_pos + 1) > max_span:
+                    matched = False
+                    break
+                cur_pos = nxt
+            if matched:
+                return True
+            start_search = first_pos + 1
+    return False
+
+
+def _find_fuzzy_level_reward_box(
+    boxes: Sequence[Dict[str, Any]],
+    keywords: Sequence[str],
+    roi: Tuple[int, int, int, int] = LEVEL_REWARD_PRIMARY_ROI,
+    exclude_keywords: Sequence[str] = _REWARD_ENTRY_BLACKLIST + THEME_SELECT_PAGE_KEYWORDS,
+    roi_pad: int = 10,
+) -> Optional[Dict[str, Any]]:
+    ex_clean = [re.sub(r"\s+", "", str(ex)) for ex in exclude_keywords if str(ex or "").strip()]
+    for kw in keywords:
+        kw_clean = re.sub(r"\s+", "", str(kw or ""))
+        if len(kw_clean) < 4:
+            continue
+        for b in boxes:
+            txt = _box_text_compact(b)
+            if not txt:
+                continue
+            if ex_clean and any(ex in txt for ex in ex_clean):
+                continue
+            if not _box_in_roi(b, roi, pad=roi_pad):
+                continue
+            if _fuzzy_match_level_reward_keyword(txt, kw_clean):
+                return dict(b)
+    return None
+
+
 def resolve_lobby_level_reward_entry(
     boxes: Sequence[Dict[str, Any]],
     configured_theme: str = "BlackFlow",
 ) -> Optional[Dict[str, Any]]:
-    """Find top-right level-reward entry with configured-theme priority and all-6-theme fallback."""
+    """Find top-right level-reward entry with configured-theme priority, all-6-theme fallback,
+    and single-character OCR tolerance strictly inside the primary top-right ROI.
+    """
     order = _theme_scan_order(configured_theme)
     primary = order[0] if order else "BlackFlow"
 
-    # Pass 1: primary top-right ROI (configured theme first, then others)
+    # Pass 1: exact match in primary top-right ROI (configured theme first, then others)
     for tkey in order:
         prof = THEME_UI_PROFILES[tkey]
         lvl_spec = prof["level_reward"]
@@ -2544,9 +2605,11 @@ def resolve_lobby_level_reward_entry(
                 "profile": copy.deepcopy(prof),
                 "box": box,
                 "matched_via_fallback": (tkey != primary),
+                "match_stage": "fullscreen_ocr",
+                "requires_panel_verify": False,
             }
 
-    # Pass 2: broader top-right fallback ROI
+    # Pass 2: exact match in broader top-right fallback ROI
     for tkey in order:
         prof = THEME_UI_PROFILES[tkey]
         lvl_spec = prof["level_reward"]
@@ -2562,8 +2625,130 @@ def resolve_lobby_level_reward_entry(
                 "profile": copy.deepcopy(prof),
                 "box": box,
                 "matched_via_fallback": (tkey != primary),
+                "match_stage": "fullscreen_ocr",
+                "requires_panel_verify": False,
+            }
+
+    # Pass 3: single-char OCR fuzzy match strictly inside primary top-right ROI (e.g. '假说辑录' -> '假说辑是')
+    for tkey in order:
+        prof = THEME_UI_PROFILES[tkey]
+        lvl_spec = prof["level_reward"]
+        box = _find_fuzzy_level_reward_box(
+            boxes,
+            lvl_spec["keywords"],
+            roi=lvl_spec.get("roi", LEVEL_REWARD_PRIMARY_ROI),
+            exclude_keywords=_REWARD_ENTRY_BLACKLIST + THEME_SELECT_PAGE_KEYWORDS,
+            roi_pad=10,
+        )
+        if box is not None:
+            return {
+                "theme": tkey,
+                "profile": copy.deepcopy(prof),
+                "box": box,
+                "matched_via_fallback": (tkey != primary),
+                "match_stage": "fullscreen_ocr_fuzzy",
+                "requires_panel_verify": False,
             }
     return None
+
+
+def build_level_reward_local_ocr_images(
+    img: Image.Image,
+    roi_norm: Tuple[float, float, float, float] = LEVEL_REWARD_LOCAL_OCR_ROI_NORM,
+    scale: float = LEVEL_REWARD_LOCAL_OCR_UPSCALE,
+) -> Dict[str, Any]:
+    """Crop top-right level-reward banner, upscale 2.5x, and build red-suppressed, adaptive-gray, and CLAHE streams."""
+    prep = build_tech_tree_local_ocr_images(img, roi_norm=roi_norm, scale=scale)
+    crop_rgb = prep["crop_rgb"]
+    eff_scale = float(prep["scale"])
+    if np is None:
+        prep["gray_adapt"] = prep["clahe_gray"]
+        return prep
+    up_w = max(2, int(round(crop_rgb.width * eff_scale)))
+    up_h = max(2, int(round(crop_rgb.height * eff_scale)))
+    up_rgb = crop_rgb.resize((up_w, up_h), Image.Resampling.BICUBIC)
+    arr = np.asarray(up_rgb, dtype=np.uint8)
+    gray = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]).astype(np.float32)
+    lmean = _box_mean_2d(gray, radius=max(9, int(round(15 * eff_scale / 2.5))))
+    bw = np.where((gray >= (lmean + 25.0)) & (gray >= 130.0), 0, 255).astype(np.uint8)
+    prep["gray_adapt"] = Image.fromarray(bw, mode="L").convert("RGB")
+    return prep
+
+
+def resolve_lobby_level_reward_via_local_ocr(
+    img: Image.Image,
+    configured_theme: str = "BlackFlow",
+    cancel_event: Optional[threading.Event] = None,
+    log_callback: Optional[Callable[[str], None]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Stage-2 top-right level-reward entry locator: crop top-right ROI, upscale 2.5x,
+    and run red-suppressed, adaptive-gray, and CLAHE OCR streams.
+    """
+    if cancel_event and cancel_event.is_set():
+        return None
+    norm_theme = normalize_roguelike_theme(configured_theme, default="BlackFlow")
+    prep = build_level_reward_local_ocr_images(img)
+    roi_1280 = prep["roi_1280"]
+
+    for stream_key, stage_name, use_inv in (
+        ("red_suppressed", "local_ocr_red_suppressed", False),
+        ("gray_adapt", "local_ocr_gray_adapt", False),
+        ("clahe_gray", "local_ocr_clahe", True),
+    ):
+        if cancel_event and cancel_event.is_set():
+            return None
+        enh_img = prep[stream_key]
+        raw_local = stage_pilot.find_text_boxes_via_ocr(
+            enh_img,
+            include_inverted=use_inv,
+            upscale_min_width=enh_img.width,
+            pad_border=20,
+            cancel_event=cancel_event,
+        )
+        mapped = _map_local_ocr_boxes_to_full_1280(raw_local, roi_1280)
+        hit = resolve_lobby_level_reward_entry(mapped, configured_theme=norm_theme)
+        if hit is not None:
+            hit["match_stage"] = stage_name
+            hit["requires_panel_verify"] = False
+            return hit
+    return None
+
+
+def _resolve_level_reward_anchor_fallback(
+    img: Image.Image,
+    confirmed_theme: Optional[str],
+    boxes: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Stage-3 level-reward entry locator: standard 16:9 top-right anchor when lobby is positively confirmed.
+    Strictly forbidden on the Integrated Strategies Theme Selection page.
+    """
+    if not confirmed_theme:
+        return None
+    if boxes and is_roguelike_theme_select_page(boxes):
+        return None
+    ow, oh = max(1, img.width), max(1, img.height)
+    if abs((float(ow) / float(oh)) - (16.0 / 9.0)) > 0.08:
+        return None
+    norm_theme = normalize_roguelike_theme(confirmed_theme, default="")
+    if norm_theme not in THEME_UI_PROFILES:
+        return None
+    prof = get_theme_ui_profile(norm_theme)
+    lvl_spec = prof["level_reward"]
+    fallback_xy = lvl_spec.get("fallback_xy") or (1085, 58)
+    cx, cy = int(fallback_xy[0]), int(fallback_xy[1])
+    return {
+        "theme": norm_theme,
+        "profile": prof,
+        "box": {
+            "text": f"{lvl_spec['name']}(锚点兜底)",
+            "compact": lvl_spec["name"],
+            "cx": cx,
+            "cy": cy,
+        },
+        "matched_via_fallback": False,
+        "match_stage": "theme_anchor_fallback",
+        "requires_panel_verify": True,
+    }
 
 
 def resolve_lobby_monthly_commission_entry(
@@ -2608,6 +2793,16 @@ def detect_lobby_theme_from_boxes(
         )
         if lvl_box is not None:
             score += 4
+        else:
+            lvl_fuzzy = _find_fuzzy_level_reward_box(
+                boxes,
+                prof["level_reward"]["keywords"],
+                roi=prof["level_reward"].get("roi", LEVEL_REWARD_PRIMARY_ROI),
+                exclude_keywords=_REWARD_ENTRY_BLACKLIST + THEME_SELECT_PAGE_KEYWORDS,
+                roi_pad=10,
+            )
+            if lvl_fuzzy is not None:
+                score += 3
         tech_box = _find_tech_tree_entry_for_profile(boxes, prof)
         if tech_box is not None:
             score += 4
@@ -4169,16 +4364,27 @@ def _claim_all_on_current_reward_page(
     cancel_event: Optional[threading.Event] = None,
     log_callback: Optional[Callable[[str], None]] = None,
     page_label: str = "奖励页",
+    prefetched_img: Optional[Image.Image] = None,
+    prefetched_boxes: Optional[List[Dict[str, Any]]] = None,
 ) -> int:
-    """Repeatedly OCR-detect and click claim buttons ('一键领取' / '领取') and dismiss popups."""
+    """Repeatedly OCR-detect and click claim buttons ('一键领取' / '全部领取' / '领取') and dismiss popups."""
     claimed = 0
     for _ in range(max_clicks):
         if cancel_event and cancel_event.is_set():
             break
-        img = stage_pilot.adb_screencap_image(adb_path, adb_addr)
-        if img is None:
-            break
-        boxes = stage_pilot.find_text_boxes_via_ocr(img, include_inverted=True)
+        if prefetched_img is not None:
+            img = prefetched_img
+            prefetched_img = None
+            if prefetched_boxes is not None:
+                boxes = prefetched_boxes
+                prefetched_boxes = None
+            else:
+                boxes = stage_pilot.find_text_boxes_via_ocr(img, include_inverted=True)
+        else:
+            img = stage_pilot.adb_screencap_image(adb_path, adb_addr)
+            if img is None:
+                break
+            boxes = stage_pilot.find_text_boxes_via_ocr(img, include_inverted=True)
 
         # First dismiss any reward-obtained popup
         popup_hit = _find_matching_ocr_box(boxes, _REWARD_DISMISS_TEXTS)
@@ -4192,6 +4398,25 @@ def _claim_all_on_current_reward_page(
             _REWARD_CLAIM_BUTTON_TEXTS,
             exclude_keywords=_REWARD_ALREADY_CLAIMED_TEXTS,
         )
+        # Fallback binarized OCR on real rendered UI when neither claim button nor already-claimed badge was read
+        if (
+            btn is None
+            and _find_matching_ocr_box(boxes, _REWARD_ALREADY_CLAIMED_TEXTS) is None
+            and _has_rendered_ui_chrome(img)
+        ):
+            bin_boxes = stage_pilot.find_text_boxes_via_ocr(
+                img, include_inverted=True, include_binarized=True, cancel_event=cancel_event
+            )
+            popup_hit = _find_matching_ocr_box(bin_boxes, _REWARD_DISMISS_TEXTS)
+            if popup_hit is not None:
+                stage_pilot.adb_tap_norm(adb_path, adb_addr, 640, 620, img.width, img.height)
+                time.sleep(0.6)
+                continue
+            btn = _find_matching_ocr_box(
+                bin_boxes,
+                _REWARD_CLAIM_BUTTON_TEXTS,
+                exclude_keywords=_REWARD_ALREADY_CLAIMED_TEXTS,
+            )
         if btn is None:
             break
         stage_pilot.adb_tap_norm(adb_path, adb_addr, btn["cx"], btn["cy"], img.width, img.height)
@@ -4441,8 +4666,11 @@ def claim_roguelike_rewards(
     theme: str = "BlackFlow",
     cancel_event: Optional[threading.Event] = None,
     log_callback: Optional[Callable[[str], None]] = None,
+    lobby_confirmed_theme: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Detect and claim level rewards (all 6 permanent themes) and monthly commissions from theme lobby."""
+    """Detect and claim level rewards (all 6 permanent themes via 3-tier OCR/anchor pipeline)
+    and monthly commissions from theme lobby.
+    """
     norm_theme = normalize_roguelike_theme(theme, default="BlackFlow")
     profile = get_theme_ui_profile(norm_theme)
     active_theme = norm_theme
@@ -4455,6 +4683,7 @@ def claim_roguelike_rewards(
         "level_rewards_claimed": 0,
         "commission_rewards_claimed": 0,
         "level_entry_found": False,
+        "level_entry_stage": "",
         "commission_entry_found": False,
         "matched_via_fallback": False,
         "actions": [],
@@ -4474,48 +4703,137 @@ def claim_roguelike_rewards(
 
     lobby_boxes = stage_pilot.find_text_boxes_via_ocr(img, include_inverted=True)
 
-    # 1. Level Rewards (configured theme priority + all-6-theme auto fallback)
+    # Hard Guard: never run level-reward local OCR or anchor fallback on Theme Selection page
+    if is_roguelike_theme_select_page(lobby_boxes):
+        result["skipped_reason"] = "theme_select_page_guard"
+        _emit(log_callback, "[WARN][RL-REWARD] 检测到当前处于集成战略「主题选择页」，已拦截领奖锚点兜底与扫描。")
+        return result
+
+    confirmed_theme = (
+        normalize_roguelike_theme(lobby_confirmed_theme, default="")
+        if lobby_confirmed_theme
+        else ""
+    )
+    det_hint = detect_lobby_theme_from_boxes(lobby_boxes, preferred_theme=norm_theme)
+    if det_hint:
+        confirmed_theme = det_hint
+    elif not confirmed_theme and is_roguelike_theme_lobby(lobby_boxes, preferred_theme=norm_theme):
+        confirmed_theme = norm_theme
+
+    # 1. Level Rewards — 3-tier pipeline:
+    #    Tier 1: Full-screen OCR (configured theme priority + all-6-theme fallback + primary-ROI fuzzy match)
     lvl_hit = resolve_lobby_level_reward_entry(lobby_boxes, configured_theme=norm_theme)
+
+    #    Tier 2: Local top-right ROI (x in [0.67,1.0], y in [0.0,0.22]) 2.5x red-suppressed / adaptive-gray / CLAHE OCR
+    if lvl_hit is None:
+        _emit(
+            log_callback,
+            f"[RL-REWARD] 全屏 OCR 未命中「{profile['level_reward']['name']}」，启动第二级右上角局部去红/增强 2.5× 放大二次 OCR...",
+        )
+        lvl_hit = resolve_lobby_level_reward_via_local_ocr(
+            img,
+            configured_theme=confirmed_theme or norm_theme,
+            cancel_event=cancel_event,
+            log_callback=log_callback,
+        )
+        if cancel_event and cancel_event.is_set():
+            result["ok"] = False
+            result["cancelled"] = True
+            return result
+
+    #    Tier 3: Confirmed-lobby standard 16:9 top-right anchor fallback (strictly blocked on theme select)
+    if lvl_hit is None and confirmed_theme:
+        lvl_hit = _resolve_level_reward_anchor_fallback(
+            img, confirmed_theme=confirmed_theme, boxes=lobby_boxes
+        )
+        if lvl_hit is not None:
+            _emit(
+                log_callback,
+                f"[RL-REWARD] 前两级 OCR 均未识出等级奖励文字，但已确认处于「{lvl_hit['profile']['display_name']}」大厅，"
+                f"启用第三级标准布局锚点兜底 ({lvl_hit['box']['cx']},{lvl_hit['box']['cy']})...",
+            )
+
     if lvl_hit is not None:
         active_theme = lvl_hit["theme"]
         active_profile = lvl_hit["profile"]
         lvl_spec = active_profile["level_reward"]
         lvl_box = lvl_hit["box"]
+        match_stage = str(lvl_hit.get("match_stage") or "fullscreen_ocr")
+        requires_verify = bool(lvl_hit.get("requires_panel_verify", False))
+        stage_note = {
+            "fullscreen_ocr": "",
+            "fullscreen_ocr_fuzzy": "[容错OCR] ",
+            "local_ocr_red_suppressed": "[去红通道放大OCR] ",
+            "local_ocr_gray_adapt": "[自适应灰度放大OCR] ",
+            "local_ocr_clahe": "[CLAHE放大OCR] ",
+            "theme_anchor_fallback": "[主题锚点兜底] ",
+        }.get(match_stage, f"[{match_stage}] ")
+
         result["detected_theme"] = active_theme
         result["matched_via_fallback"] = bool(lvl_hit["matched_via_fallback"])
         result["level_entry_found"] = True
+        result["level_entry_stage"] = match_stage
         if lvl_hit["matched_via_fallback"]:
             _emit(
                 log_callback,
-                f"[RL-REWARD] 按配置主题「{profile['display_name']}」未命中，已自动泛匹配当前大厅"
+                f"[RL-REWARD] {stage_note}按配置主题「{profile['display_name']}」未命中，已自动泛匹配当前大厅"
                 f"「{active_profile['display_name']}」等级奖励入口「{lvl_box['text']}」({lvl_box['cx']},{lvl_box['cy']})，进入领奖...",
             )
         else:
             _emit(
                 log_callback,
-                f"[RL-REWARD] 主界面定位等级奖励入口「{lvl_box['text']}」({lvl_box['cx']},{lvl_box['cy']})，进入领奖...",
+                f"[RL-REWARD] {stage_note}主界面定位等级奖励入口「{lvl_box['text']}」({lvl_box['cx']},{lvl_box['cy']})，进入领奖...",
             )
         stage_pilot.adb_tap_norm(adb_path, adb_addr, lvl_box["cx"], lvl_box["cy"], img.width, img.height)
         time.sleep(1.0)
-        n_lvl = _claim_all_on_current_reward_page(
-            adb_path, adb_addr, cancel_event=cancel_event, log_callback=log_callback, page_label=lvl_spec["name"]
-        )
-        result["level_rewards_claimed"] = n_lvl
-        result["actions"].append({"entry": lvl_spec["name"], "claimed": n_lvl, "theme": active_theme})
-        if n_lvl == 0:
-            _emit(log_callback, f"[RL-REWARD] {lvl_spec['name']}：当前无可领取的等级奖励。")
-        _tap_return_to_lobby(
-            adb_path, adb_addr, maa_dir, active_theme, cancel_event=cancel_event, log_callback=log_callback
-        )
+
+        entered_ok = True
+        prefetched_img: Optional[Image.Image] = None
+        prefetched_boxes: Optional[List[Dict[str, Any]]] = None
+        if requires_verify:
+            v_img = stage_pilot.adb_screencap_image(adb_path, adb_addr)
+            if v_img is None:
+                entered_ok = False
+                result["level_entry_found"] = False
+            else:
+                v_boxes = stage_pilot.find_text_boxes_via_ocr(v_img, include_inverted=True, cancel_event=cancel_event)
+                if is_roguelike_theme_select_page(v_boxes):
+                    entered_ok = False
+                    result["level_entry_found"] = False
+                    _emit(log_callback, "[WARN][RL-REWARD] 锚点兜底后检测到处于「主题选择页」，中止等级奖励领取。")
+                elif is_roguelike_theme_lobby(v_boxes, preferred_theme=active_theme):
+                    entered_ok = False
+                    result["level_entry_found"] = False
+                    _emit(log_callback, f"[WARN][RL-REWARD] 锚点兜底点击后仍停留在「{active_profile['display_name']}」大厅，未进入等级奖励页，安全跳过。")
+                else:
+                    prefetched_img = v_img
+                    prefetched_boxes = v_boxes
+
+        if entered_ok:
+            n_lvl = _claim_all_on_current_reward_page(
+                adb_path,
+                adb_addr,
+                cancel_event=cancel_event,
+                log_callback=log_callback,
+                page_label=lvl_spec["name"],
+                prefetched_img=prefetched_img,
+                prefetched_boxes=prefetched_boxes,
+            )
+            result["level_rewards_claimed"] = n_lvl
+            result["actions"].append({"entry": lvl_spec["name"], "claimed": n_lvl, "theme": active_theme})
+            if n_lvl == 0:
+                _emit(log_callback, f"[RL-REWARD] {lvl_spec['name']}：当前无可领取的等级奖励。")
+            _tap_return_to_lobby(
+                adb_path, adb_addr, maa_dir, active_theme, cancel_event=cancel_event, log_callback=log_callback
+            )
     else:
-        det_hint = detect_lobby_theme_from_boxes(lobby_boxes, preferred_theme=norm_theme)
         if det_hint:
             active_theme = det_hint
             active_profile = get_theme_ui_profile(det_hint)
             result["detected_theme"] = active_theme
         _emit(
             log_callback,
-            f"[RL-REWARD] 主界面未识别到等级奖励入口（配置主题「{profile['display_name']}」对应「{profile['level_reward']['name']}」，泛匹配 6 主题均未命中），跳过等级奖励领取。",
+            f"[RL-REWARD] 主界面未识别到等级奖励入口（配置主题「{profile['display_name']}」对应「{profile['level_reward']['name']}」，全屏/局部二次 OCR 泛匹配 6 主题均未命中），跳过等级奖励领取。",
         )
 
     if cancel_event and cancel_event.is_set():
@@ -5541,7 +5859,13 @@ def run_roguelike_post_settlement(
             out["rewards"] = {"ok": True, "source": "maa_native", "note": "已由 MAA 原生任务处理领奖"}
         else:
             out["rewards"] = claim_roguelike_rewards(
-                adb_path, adb_addr, maa_dir, theme=eff_theme, cancel_event=cancel_event, log_callback=log_callback
+                adb_path,
+                adb_addr,
+                maa_dir,
+                theme=eff_theme,
+                cancel_event=cancel_event,
+                log_callback=log_callback,
+                lobby_confirmed_theme=confirmed_lobby_theme,
             )
             if out["rewards"].get("detected_theme"):
                 eff_theme = normalize_roguelike_theme(str(out["rewards"]["detected_theme"]), default=eff_theme)

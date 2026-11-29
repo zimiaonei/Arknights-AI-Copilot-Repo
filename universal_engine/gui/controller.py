@@ -1408,6 +1408,11 @@ class LauncherController:
         rl_roles = _get_opt_field(rl_cfg, "roles", "取长补短")
         rl_core_char = str(rl_cfg.get("core_char", "") or "")
         rl_starts_count = rl_cfg.get("starts_count")
+        raw_rl_task_timeout = rl_cfg.get("timeout_sec", 0)
+        try:
+            rl_task_timeout_sec = max(0, int(raw_rl_task_timeout)) if raw_rl_task_timeout not in (None, "") else 0
+        except Exception:
+            rl_task_timeout_sec = 0
         rl_ai_copilot = bool(rl_cfg.get("ai_copilot_enabled", False))
         rl_timeout_fallback = bool(rl_cfg.get("ai_auto_fallback_on_timeout", True))
         rl_timeout_sec = float(rl_cfg.get("ai_decision_timeout_sec", 45.0) or 45.0)
@@ -1476,6 +1481,7 @@ class LauncherController:
             "roles": rl_roles,
             "core_char": rl_core_char,
             "starts_count": rl_starts_count,
+            "timeout_sec": rl_task_timeout_sec,
             "ai_copilot_enabled": rl_ai_copilot,
             "ai_auto_fallback_on_timeout": rl_timeout_fallback,
             "ai_decision_timeout_sec": rl_timeout_sec,
@@ -1546,6 +1552,7 @@ class LauncherController:
             "rl_roles": rl_roles,
             "rl_core_char": rl_core_char,
             "rl_starts_count": rl_starts_count,
+            "rl_task_timeout_sec": rl_task_timeout_sec,
             "rl_ai_copilot": rl_ai_copilot,
             "rl_timeout_fallback": rl_timeout_fallback,
             "rl_timeout_sec": rl_timeout_sec,
@@ -1712,6 +1719,9 @@ class LauncherController:
             if "starts_count" in r:
                 sc = r["starts_count"]
                 rl_cfg["starts_count"] = _safe_int(sc) if sc not in (None, "") else None
+            if "timeout_sec" in r:
+                rl_to = r["timeout_sec"]
+                rl_cfg["timeout_sec"] = max(0, _safe_int(rl_to, 0)) if rl_to not in (None, "") else 0
             if "ai_copilot_enabled" in r:
                 rl_cfg["ai_copilot_enabled"] = bool(r["ai_copilot_enabled"])
             if "ai_auto_fallback_on_timeout" in r:
@@ -1898,6 +1908,11 @@ class LauncherController:
             sc_val = _safe_int(raw_sc) if raw_sc not in (None, "") else None
             if not has_rl or sc_val != prev_settings.get("rl_starts_count"):
                 rl_cfg["starts_count"] = sc_val
+        if "rl_task_timeout_sec" in payload:
+            raw_rl_to = payload["rl_task_timeout_sec"]
+            rl_to_val = max(0, _safe_int(raw_rl_to, 0)) if raw_rl_to not in (None, "") else 0
+            if not has_rl or rl_to_val != prev_settings.get("rl_task_timeout_sec"):
+                rl_cfg["timeout_sec"] = rl_to_val
         if "rl_ai_copilot" in payload:
             rac = bool(payload["rl_ai_copilot"])
             if not has_rl or rac != prev_settings.get("rl_ai_copilot"):
